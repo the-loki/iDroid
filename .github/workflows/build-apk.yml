@@ -1,0 +1,135 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Builds an installable iDroid APK on a GitHub-hosted macOS runner, with no secrets and
+# no self-hosted machine. Based on the project's upstream apk.yml, reduced to what a fork
+# can do: no GPU stack (CPU rendering), no release signing key (a key made for the run),
+# and the guest parts are compiled against whatever iPhoneOS SDK the image carries.
+#
+# Inputs: ref (what to build), upload_artifact.
+name: Build APK (fork)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch/tag/commit to build'
+        required: false
+        default: 'main'
+      upload_artifact:
+        description: 'Upload the APK as a workflow artifact'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      ANDROID_NDK_VERSION: 29.0.14206865
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 0 # every tag: the version comes from git describe
+
+      - name: Toolchain check
+        run: |
+          set -e
+          echo "Xcode:       $(xcodebuild -version | head -1)"
+          echo "iPhoneOS SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "macOS SDK:   $(xcrun --sdk macosx --show-sdk-version)"
+          echo "Java:        $(java -version 2>&1 | head -1)"
+          echo "CMake:       $(cmake --version | head -1)"
+          echo "Ninja:       $(ninja --version)"
+          echo "SDK root:    $ANDROID_HOME"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+
+      - name: Android NDK and platform
+        run: |
+          set -e
+          SDK="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKM" ] || SDKM="$(ls "$SDK"/cmdline-tools/*/bin/sdkmanager | tail -1)"
+          NDK="$SDK/ndk/$ANDROID_NDK_VERSION"
+          if [ ! -d "$NDK" ]; then
+            yes | "$SDKM" --licenses >/dev/null 2>&1 || true
+            "$SDKM" "ndk;$ANDROID_NDK_VERSION" >/dev/null
+          fi
+          test -d "$NDK"
+          echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
+          # The manifest's targetSdk needs its android.jar; the image may carry a newer rev only.
+          if [ ! -f "$SDK/platforms/android-37/android.jar" ]; then
+            "$SDKM" "platforms;android-37" >/dev/null || "$SDKM" "platforms;android-37.0" >/dev/null || true
+          fi
+          ls "$SDK/platforms" | tr '\n' ' '; echo
+
+      - name: ikernel
+        run: scripts/build.sh
+
+      - name: Guest parts (iOS/macOS SDK)
+        # The scripts ask for -miphoneos-version-min=27.0 / -mmacosx-version-min=27.0. A hosted
+        # image may only carry an older SDK; the code uses no 27-only API, so lower the floor to
+        # the SDK available. A part that still fails does not stop the APK: build-apk.sh warns
+        # about what is missing and packs the rest.
+        run: |
+          set -u
+          IOS=$(xcrun --sdk iphoneos --show-sdk-version)
+          MAC=$(xcrun --sdk macosx --show-sdk-version)
+          echo "building guest parts for iOS $IOS / macOS $MAC"
+          for f in scripts/build-camera.sh scripts/build-audio.sh scripts/build-dns.sh \
+                   scripts/build-installer.sh scripts/build-location.sh; do
+            sed -i '' -E "s/version-min=27\.0/version-min=${IOS%.*}.0/g" "$f"
+          done
+          for f in scripts/build-camera.sh scripts/build-audio.sh scripts/build-dns.sh \
+                   scripts/build-installer.sh scripts/build-location.sh; do
+            echo "=== $f"
+            sh "$f" || echo "::warning::$f failed; that part is left out of the APK"
+          done
+
+      - name: APK
+        run: |
+          set -e
+          scripts/build-apk.sh 2>&1 | tee build/apk.log
+          NAME="iDroid-$(git describe --tags --always --dirty 2>/dev/null || echo build)-$(git rev-parse --short HEAD)"
+          mkdir -p out
+          cp build/apk/idroid.apk "out/$NAME.apk"
+          (cd out && shasum -a 256 "$NAME.apk" | tee "$NAME.apk.sha256")
+          echo "NAME=$NAME" >> "$GITHUB_ENV"
+          {
+            echo "## APK built"
+            echo
+            echo '```'
+            cat "out/$NAME.apk.sha256"
+            echo '```'
+            echo
+            echo "Version: $(sed -n 's/^build-apk.sh: version \(.*\)/\1/p' build/apk.log)"
+            echo
+            echo "### Parts the APK lacks (if any)"
+            echo '```'
+            grep '^build-apk.sh: no' build/apk.log || echo '(none: every part is in it)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Signing certificate
+        run: |
+          BT="$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -1)"
+          "$BT/apksigner" verify --print-certs "out/$NAME.apk" | sed -n '1,8p' >> "$GITHUB_STEP_SUMMARY" || true
+
+      - uses: actions/upload-artifact@v4
+        if: inputs.upload_artifact != false
+        with:
+          name: ${{ env.NAME }}
+          path: out/
+          if-no-files-found: error

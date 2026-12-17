@@ -17,8 +17,6 @@ on:
         description: 'Branch/tag/commit to build'
         required: false
         default: 'main'
-  push:
-    branches: ['local-build-full']
 
 permissions:
   contents: read
