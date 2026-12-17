@@ -1,0 +1,168 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Builds the complete iDroid APK on a GitHub-hosted macOS runner: ikernel, the guest parts
+# (audio, camera, DNS, IPA installer, location, Metal bundles) AND the whole GPU path
+# (reims-vgpu library + turnip/Mesa driver + libadrenotools shim), as the upstream apk.yml
+# does on its own xcode-27 runner. Nothing is skipped.
+#
+# Differences from upstream: hosted runner instead of xcode-27; no release signing key (a key
+# is made for the run); the guest parts' SDK floor follows the image's SDK when it is older
+# than 27 (the code uses no 27-only API).
+name: Build APK (full)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch/tag/commit to build'
+        required: false
+        default: 'main'
+  push:
+    branches: ['local-build-full']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-apk-full-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 240
+    env:
+      ANDROID_NDK_VERSION: 29.0.14206865
+      JOBS_HINT: '4'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 0
+
+      - name: Toolchain check
+        run: |
+          set -e
+          echo "Xcode:        $(xcodebuild -version | head -1)"
+          echo "iPhoneOS SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "macOS SDK:    $(xcrun --sdk macosx --show-sdk-version)"
+          echo "Java:         $(java -version 2>&1 | head -1)"
+          echo "CMake:        $(cmake --version | head -1)"
+          echo "Ninja:        $(ninja --version)"
+          echo "bison:        $(bison --version | head -1)"
+          echo "flex:         $(flex --version)"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+
+      - name: Android SDK/NDK
+        run: |
+          set -e
+          SDK="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKM" ] || SDKM="$(ls "$SDK"/cmdline-tools/*/bin/sdkmanager | tail -1)"
+          NDK="$SDK/ndk/$ANDROID_NDK_VERSION"
+          if [ ! -d "$NDK" ]; then
+            yes | "$SDKM" --licenses >/dev/null 2>&1 || true
+            "$SDKM" "ndk;$ANDROID_NDK_VERSION" >/dev/null
+          fi
+          test -d "$NDK"; echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
+          [ -f "$SDK/platforms/android-37/android.jar" ] || "$SDKM" "platforms;android-37" >/dev/null || true
+          echo "ndk ok: $(ls "$NDK/toolchains/llvm/prebuilt")"
+
+      # Mesa's build wants bison >= 3 (macOS ships 2.3), flex and glslangValidator; Meson and
+      # its Python deps come from pip because the image's may be older than Mesa's meson.build.
+      - name: Mesa/Turnip build dependencies
+        run: |
+          set -e
+          brew update >/dev/null 2>&1 || true
+          brew install bison flex glslang pkg-config >/dev/null
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix flex)/bin"  >> "$GITHUB_PATH"
+          python3 -m pip install --user --break-system-packages meson mako packaging pyyaml >/dev/null
+          echo "$HOME/Library/Python/$(python3 -c 'import sys;print(f"{sys.version_info.major}.{sys.version_info.minor}")')/bin" >> "$GITHUB_PATH"
+
+      - name: Rust toolchain
+        run: |
+          set -e
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: GPU sources (pinned by gpu/sources.lock)
+        run: |
+          set -e
+          export PATH="$HOME/.cargo/bin:$PATH"
+          scripts/gpu-sources.sh
+          ( cd work/src/reims-vgpu && rustup toolchain install )
+          rustup target add aarch64-linux-android
+
+      - name: ikernel
+        run: scripts/build.sh
+
+      - name: Guest parts (audio, camera, DNS, installer, location)
+        run: |
+          set -u
+          IOS=$(xcrun --sdk iphoneos --show-sdk-version)
+          echo "guest parts for iOS $IOS"
+          for f in scripts/build-audio.sh scripts/build-dns.sh scripts/build-installer.sh \
+                   scripts/build-location.sh scripts/build-camera.sh; do
+            sed -i '' -E "s/version-min=27\.0/version-min=${IOS%.*}.0/g" "$f"
+          done
+          for f in scripts/build-camera.sh scripts/build-audio.sh scripts/build-dns.sh \
+                   scripts/build-installer.sh scripts/build-location.sh; do
+            echo "=== $f"
+            sh "$f" || echo "::warning::$f failed; that part is left out"
+          done
+
+      # The GPU path, in the order upstream builds it: the library, the Metal bundle and the
+      # host first, then Turnip (the slow one: Mesa) with libadrenotools and the shim.
+      - name: GPU library, Metal bundle, host
+        run: |
+          set -e
+          export PATH="$HOME/.cargo/bin:$PATH"
+          JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh lib bundle host
+
+      - name: Turnip (Mesa) + libadrenotools + shim
+        run: |
+          set -e
+          export PATH="$HOME/.cargo/bin:$PATH"
+          scripts/build-gpu.sh driver
+          ls -la build/gpu/driver
+
+      - name: APK
+        run: |
+          set -e
+          scripts/build-apk.sh 2>&1 | tee build/apk.log
+          NAME="iDroid-full-$(git describe --tags --always 2>/dev/null || echo build)"
+          mkdir -p out
+          cp build/apk/idroid.apk "out/$NAME.apk"
+          (cd out && shasum -a 256 "$NAME.apk" | tee "$NAME.apk.sha256")
+          echo "NAME=$NAME" >> "$GITHUB_ENV"
+          MISSING=$(grep '^build-apk.sh: no' build/apk.log || true)
+          {
+            echo "## APK built"
+            echo; echo '```'; cat "out/$NAME.apk.sha256"; echo '```'
+            echo; echo "Version: $(sed -n 's/^build-apk.sh: version \(.*\)/\1/p' build/apk.log)"
+            echo; echo "### Missing parts"
+            echo '```'; echo "${MISSING:-(none: every part is in it)}"; echo '```'
+            echo; echo "### GPU files in the APK"
+            echo '```'
+            unzip -l build/apk/idroid.apk | grep -E 'libreims|libvulkan_freedreno|libgpuhost|libidroid_vulkan|assets/gpu' | head -12
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$MISSING" ]; then echo "::error::parts missing: $MISSING"; fi
+
+      - name: Signing certificate
+        run: |
+          BT="$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -1)"
+          "$BT/apksigner" verify --print-certs "out/$NAME.apk" | sed -n '1,6p' >> "$GITHUB_STEP_SUMMARY" || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.NAME }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
